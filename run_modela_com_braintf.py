@@ -4,14 +4,9 @@ from __future__ import annotations
 
 import argparse
 import copy
-import os
 import random
 from pathlib import Path
 from types import SimpleNamespace
-
-# The released Com-BrainTF implementation creates prompt tokens with `.cuda()`.
-# Restrict visibility before importing PyTorch so every such tensor uses one GPU.
-os.environ["CUDA_VISIBLE_DEVICES"] = os.environ.get("COM_BRAINTF_GPU", "0")
 
 import numpy as np
 import pandas as pd
@@ -137,7 +132,7 @@ def main() -> None:
     args = parse_args()
     if not torch.cuda.is_available():
         raise RuntimeError("Com-BrainTF requires CUDA because the released model creates CUDA prompt tokens.")
-    print(f"Device: cuda:0 | visible CUDA GPUs: {torch.cuda.device_count()} | physical GPU selector: {os.environ['CUDA_VISIBLE_DEVICES']}")
+    print(f"Device: cuda | visible CUDA GPUs: {torch.cuda.device_count()}")
     fc = np.load(args.data_root / "X_cc200.npy").astype(np.float32)
     labels = np.load(args.data_root / "labels.npy").astype(np.int64)
     if fc.ndim != 3 or fc.shape[1] != fc.shape[2] or fc.shape[1] != 200:
