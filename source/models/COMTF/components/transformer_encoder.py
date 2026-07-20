@@ -14,10 +14,12 @@ class InterpretableTransformerEncoder(TransformerEncoderLayer):
         print(f"nhead = {nhead}")
 
     def _sa_block(self, x: Tensor,
-                  attn_mask: Optional[Tensor], key_padding_mask: Optional[Tensor]) -> Tensor:
+                  attn_mask: Optional[Tensor], key_padding_mask: Optional[Tensor],
+                  is_causal: bool = False) -> Tensor:
         x, weights = self.self_attn(x, x, x,
                                     attn_mask=attn_mask,
                                     key_padding_mask=key_padding_mask,
+                                    is_causal=is_causal,
                                     need_weights=True,
                                     average_attn_weights=False)
         self.attention_weights = weights
