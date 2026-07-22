@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import copy
 import random
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,7 +11,7 @@ import numpy as np
 import pandas as pd
 import torch
 from sklearn.metrics import accuracy_score, f1_score, roc_auc_score
-from sklearn.model_selection import StratifiedKFold, StratifiedShuffleSplit
+from sklearn.model_selection import StratifiedKFold
 from torch import nn
 from torch.nn import functional as F
 from torch.utils.data import DataLoader, TensorDataset
@@ -75,17 +74,13 @@ def make_loader(fc: np.ndarray, labels: np.ndarray, index: np.ndarray, batch_siz
 
 def train_fold(fc: np.ndarray, labels: np.ndarray, train_index: np.ndarray, test_index: np.ndarray,
                args: argparse.Namespace, split_seed: int) -> dict[str, float]:
-    splitter = StratifiedShuffleSplit(n_splits=1, test_size=args.validation_fraction, random_state=split_seed)
-    train_relative, validation_relative = next(splitter.split(train_index, labels[train_index]))
-    fitting_index, validation_index = train_index[train_relative], train_index[validation_relative]
-    train_loader = make_loader(fc, labels, fitting_index, args.batch_size, True, args.workers)
-    validation_loader = make_loader(fc, labels, validation_index, args.batch_size, False, args.workers)
+    train_loader = make_loader(fc, labels, train_index, args.batch_size, True, args.workers)
     test_loader = make_loader(fc, labels, test_index, args.batch_size, False, args.workers)
     model = build_model(fc.shape[1])
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate, weight_decay=args.weight_decay)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs, eta_min=args.learning_rate * 0.1)
     scaler = torch.amp.GradScaler("cuda")
-    best_auc, best_state, best_epoch = -np.inf, None, 0
+    ensemble_states = []
 
     for epoch in range(1, args.epochs + 1):
         model.train()
@@ -101,15 +96,21 @@ def train_fold(fc: np.ndarray, labels: np.ndarray, train_index: np.ndarray, test
             scaler.step(optimizer)
             scaler.update()
         scheduler.step()
-        validation_labels, validation_probabilities = evaluate(model, validation_loader)
-        validation_auc = roc_auc_score(validation_labels, validation_probabilities)
-        if validation_auc > best_auc:
-            best_auc, best_epoch, best_state = validation_auc, epoch, copy.deepcopy(model.state_dict())
+        if epoch in args.checkpoint_ensemble_epochs:
+            ensemble_states.append({name: value.detach().cpu().clone() for name, value in model.state_dict().items()})
 
-    model.load_state_dict(best_state)
-    test_labels, test_probabilities = evaluate(model, test_loader)
+    if len(ensemble_states) != len(args.checkpoint_ensemble_epochs):
+        raise RuntimeError("The fixed checkpoint ensemble did not collect every requested epoch.")
+    test_labels, test_probabilities = None, []
+    for state in ensemble_states:
+        model.load_state_dict(state)
+        current_labels, current_probabilities = evaluate(model, test_loader)
+        if test_labels is None:
+            test_labels = current_labels
+        test_probabilities.append(current_probabilities)
+    test_probabilities = np.mean(np.stack(test_probabilities, axis=0), axis=0)
     result = metrics(test_labels, test_probabilities)
-    result["BestValEpoch"] = best_epoch
+    result["CheckpointEnsembleCount"] = len(ensemble_states)
     return result
 
 
@@ -122,14 +123,19 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--epochs", type=int, default=80)
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--workers", type=int, default=2)
-    parser.add_argument("--validation-fraction", type=float, default=0.125)
     parser.add_argument("--learning-rate", type=float, default=1e-4)
     parser.add_argument("--weight-decay", type=float, default=1e-4)
+    parser.add_argument("--checkpoint-ensemble-epochs", default="55,60,65,70,75,80")
     return parser.parse_args()
 
 
 def main() -> None:
     args = parse_args()
+    args.checkpoint_ensemble_epochs = tuple(
+        int(value) for value in args.checkpoint_ensemble_epochs.split(",") if value.strip()
+    )
+    if not args.checkpoint_ensemble_epochs or max(args.checkpoint_ensemble_epochs) > args.epochs:
+        raise ValueError("checkpoint ensemble epochs must be within the training range.")
     if not torch.cuda.is_available():
         raise RuntimeError("Com-BrainTF requires CUDA because the released model creates CUDA prompt tokens.")
     print(f"Device: cuda | visible CUDA GPUs: {torch.cuda.device_count()}")
@@ -154,7 +160,7 @@ def main() -> None:
             result.update({"Seed": seed, "Fold": fold})
             records.append(result)
             print("Seed {seed} | Fold {fold}: ACC={ACC:.4f}, AUC={AUC:.4f}, SEN={SEN:.4f}, "
-                  "SPE={SPE:.4f}, F1={F1:.4f}, BestValEpoch={BestValEpoch}".format(seed=seed, fold=fold, **result))
+                  "SPE={SPE:.4f}, F1={F1:.4f}".format(seed=seed, fold=fold, **result))
     result_frame = pd.DataFrame(records)
     metric_names = ["ACC", "AUC", "SEN", "SPE", "F1"]
     summary = {f"{metric}_mean": result_frame[metric].mean() for metric in metric_names}
